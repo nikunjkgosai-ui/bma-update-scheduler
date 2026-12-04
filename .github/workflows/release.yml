@@ -50,6 +50,7 @@ jobs:
           mkdir -p build/bma-update-scheduler
           rsync -a ./ build/bma-update-scheduler/ \
             --exclude '.git/' \
+            --exclude '/.gitignore' \
             --exclude '.github/' \
             --exclude 'tests/' \
             --exclude 'build/' \
