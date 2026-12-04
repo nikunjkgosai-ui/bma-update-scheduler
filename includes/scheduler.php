@@ -52,7 +52,15 @@ function bma_us_add_admin_menu() {
     if ( '' === $capability ) {
         return;
     }
-    add_menu_page( 'BMA Update Scheduler', 'Update Scheduler', $capability, 'bma-update-scheduler', 'bma_us_render_dashboard', 'dashicons-update', 3.1 );
+    $label = 'Update Center';
+    $updates = wp_get_update_data();
+    $count = (int) ( $updates['counts']['plugins'] ?? 0 )
+        + (int) ( $updates['counts']['themes'] ?? 0 )
+        + (int) ( $updates['counts']['wordpress'] ?? 0 );
+    if ( $count > 0 ) {
+        $label .= sprintf( ' <span class="update-plugins count-%1$d"><span class="plugin-count">%1$d</span></span>', $count );
+    }
+    add_menu_page( 'BMA Update Scheduler', $label, $capability, 'bma-update-scheduler', 'bma_us_render_dashboard', 'dashicons-update', 3.1 );
     
 }
 
@@ -1359,14 +1367,14 @@ function bma_us_check_existing_backup() {
 }
 
 
-function bma_us_execute_guarded_updates( $plugins, $themes, $core, $trigger ) {
+function bma_us_execute_guarded_updates( $plugins, $themes, $core, $trigger, $retry_user_id = 0 ) {
     
  $health = null;
     $locked = false;
     $safety = array( 'passed' => true, 'blockers' => array(), 'warnings' => array() );
     
  $settings = bma_us_get_settings();
-    $user_id = 'scheduled' === $trigger ? absint( $settings['scheduled_by'] ?? 0 ) : get_current_user_id();
+    $user_id = $retry_user_id ?: ( 'scheduled' === $trigger ? absint( $settings['scheduled_by'] ?? 0 ) : get_current_user_id() );
     
  foreach ( array( 'update_plugins' => ! empty( $plugins ), 'update_themes' => ! empty( $themes ), 'update_core' => (bool) $core ) as $capability => $needed ) {
         if ( $needed && ( ! $user_id || ! user_can( $user_id, $capability ) ) ) {
@@ -1411,6 +1419,9 @@ function bma_us_execute_guarded_updates( $plugins, $themes, $core, $trigger ) {
                 $health = $current_health;
                 
             }
+            if ( ! $retry_user_id ) {
+                bma_us_queue_rank_math_retry( $results, $trigger, $user_id );
+            }
             
         }
         
@@ -1439,6 +1450,80 @@ function bma_us_execute_guarded_updates( $plugins, $themes, $core, $trigger ) {
     return $results;
     
 
+}
+
+function bma_us_queue_rank_math_retry( &$results, $trigger, $user_id ) {
+    $free = 'seo-by-rank-math/rank-math.php';
+    $pro  = 'seo-by-rank-math-pro/rank-math-pro.php';
+    $free_updated = false;
+    $pro_index = null;
+    foreach ( $results['details'] as $index => $detail ) {
+        if ( 'plugin' !== $detail['type'] ) {
+            continue;
+        }
+        if ( $free === $detail['item'] && 'success' === $detail['status'] ) {
+            $free_updated = true;
+        }
+        if ( $pro === $detail['item'] && 'failed' === $detail['status'] && 'no_package' === ( $detail['error_code'] ?? '' ) ) {
+            $pro_index = $index;
+        }
+    }
+    if ( ! $free_updated || null === $pro_index || ! is_plugin_active( $free ) ) {
+        return;
+    }
+
+    $hook = 'bma_us_rank_math_pro_retry';
+    $pending = get_option( $hook, array() );
+    if ( ! empty( $pending ) && time() >= ( $pending['expires'] ?? 0 ) ) {
+        delete_option( $hook );
+    }
+    $token = wp_generate_uuid4();
+    $job = array(
+        'token' => $token,
+        'user_id' => $user_id,
+        'trigger' => $trigger,
+        'expires' => time() + 30 * MINUTE_IN_SECONDS,
+        'pro_version' => get_plugins()[ $pro ]['Version'] ?? '',
+    );
+    if ( ! add_option( $hook, $job, '', false ) ) {
+        return;
+    }
+    $queued = wp_schedule_single_event( time() + MINUTE_IN_SECONDS, $hook, array( $token ), true );
+    if ( true !== $queued ) {
+        delete_option( $hook );
+        $results['details'][ $pro_index ]['message'] .= ' The automatic retry could not be scheduled.';
+        return;
+    }
+    $results['details'][ $pro_index ]['message'] .= ' One retry is queued for a fresh WordPress request.';
+}
+
+add_action( 'bma_us_rank_math_pro_retry', 'bma_us_run_rank_math_pro_retry' );
+function bma_us_run_rank_math_pro_retry( $token ) {
+    $hook = 'bma_us_rank_math_pro_retry';
+    $job = get_option( $hook, array() );
+    if ( $token !== ( $job['token'] ?? null ) || ! delete_option( $hook ) ) {
+        return;
+    }
+
+    $pro = 'seo-by-rank-math-pro/rank-math-pro.php';
+    $trigger = $job['trigger'];
+    $user_id = absint( $job['user_id'] );
+    if ( 'scheduled' === $trigger ) {
+        $settings = bma_us_get_settings();
+        if ( empty( $settings['enabled'] ) || empty( $settings['plugins'] ) || $user_id !== absint( $settings['scheduled_by'] ?? 0 ) ||
+            ( ! empty( $settings['selected_plugins'] ) && ! in_array( $pro, $settings['selected_plugins'], true ) ) ) {
+            return;
+        }
+    }
+    bma_us_load_update_files();
+    if ( time() >= $job['expires'] || ! $user_id || ! is_plugin_active( 'seo-by-rank-math/rank-math.php' ) ||
+        '' === $job['pro_version'] || $job['pro_version'] !== ( get_plugins()[ $pro ]['Version'] ?? '' ) ) {
+        return;
+    }
+
+    delete_site_transient( 'update_plugins' );
+    wp_update_plugins();
+    bma_us_execute_guarded_updates( array( $pro ), array(), false, $trigger, $user_id );
 }
 
 function bma_us_interrupted_results( $plugins, $themes, $core ) {
@@ -1825,7 +1910,7 @@ function bma_us_run_updates( $plugins = array(), $themes = array(), $update_core
                 }
                 if ( is_wp_error( $result ) ) {
                     $results['failed']++;
-                    $results['details'][] = array( 'type' => 'plugin', 'item' => $plugin_file, 'status' => 'failed', 'message' => $result->get_error_message(), );
+                    $results['details'][] = array( 'type' => 'plugin', 'item' => $plugin_file, 'status' => 'failed', 'message' => $result->get_error_message(), 'error_code' => $result->get_error_code(), );
                     continue;
                     
                 }

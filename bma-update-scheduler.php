@@ -2,7 +2,7 @@
 /**
  * Plugin Name: BMA Update Scheduler
  * Description: Manual and scheduled WordPress updates with an existing-backup safety gate, history, health checks and email alerts.
- * Version: 1.0.31
+ * Version: 1.0.32
  * Requires at least: 6.3
  * Requires PHP: 7.4
  * Author: Branding Marketing Agency
@@ -120,7 +120,7 @@ final class BMA_US_Plugin {
 
  public static function deactivate_site() {
   $errors = array();
-  foreach ( array( BMA_US_CRON_HOOK, 'bma_us_verify_scheduled_backup_event' ) as $hook ) {
+  foreach ( array( BMA_US_CRON_HOOK, 'bma_us_verify_scheduled_backup_event', 'bma_us_rank_math_pro_retry' ) as $hook ) {
    $result = wp_unschedule_hook( $hook, true );
    if ( is_wp_error( $result ) || false === $result ) { $errors[] = $hook; }
   }
@@ -129,6 +129,7 @@ final class BMA_US_Plugin {
   } else { delete_option( 'bma_us_plugin_lifecycle_error' ); }
   delete_transient( 'bma_us_pending_backup_update' );
   delete_option( 'bma_us_scheduled_pending_backup' );
+  delete_option( 'bma_us_rank_math_pro_retry' );
   // Keep settings, authorization, notification address, reports and all UpdraftPlus data.
  }
 
