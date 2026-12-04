@@ -2,7 +2,7 @@
 /**
  * Plugin Name: BMA Update Scheduler
  * Description: Manual and scheduled WordPress updates with an existing-backup safety gate, history, health checks and email alerts.
- * Version: 1.0.29
+ * Version: 1.0.30
  * Requires at least: 6.3
  * Requires PHP: 7.4
  * Author: Branding Marketing Agency
@@ -76,8 +76,10 @@ final class BMA_US_Plugin {
  }
 
  public static function links( $links ) {
-  if ( current_user_can( 'update_core' ) ) {
+  if ( self::$loaded && '' !== bma_us_dashboard_capability() ) {
    array_unshift( $links, '<a href="' . esc_url( admin_url( 'admin.php?page=bma-update-scheduler' ) ) . '">Settings</a>' );
+  }
+  if ( self::$loaded && '' !== BMA_US_Site_Manager_Connection::management_capability() ) {
    $links[] = '<a href="' . esc_url( admin_url( 'tools.php?page=bma-us-site-manager-connection' ) ) . '">Site Manager Connection</a>';
   }
   if ( current_user_can( 'update_plugins' ) ) {

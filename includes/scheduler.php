@@ -31,8 +31,28 @@ define( 'BMA_US_LOCK', 'bma_us_update_lock' );
 add_action( 'admin_menu', 'bma_us_add_admin_menu' );
 
 
+function bma_us_dashboard_capability() {
+    foreach ( array( 'update_core', 'update_plugins', 'update_themes' ) as $capability ) {
+        if ( current_user_can( $capability ) ) {
+            return $capability;
+        }
+    }
+    return '';
+}
+
+function bma_us_can_manage_schedule() {
+    if ( current_user_can( 'update_core' ) ) {
+        return true;
+    }
+    return current_user_can( 'manage_options' ) && '' !== bma_us_dashboard_capability();
+}
+
 function bma_us_add_admin_menu() {
-    add_menu_page( 'BMA Update Scheduler', 'Update Scheduler', 'update_core', 'bma-update-scheduler', 'bma_us_render_dashboard', 'dashicons-update', 3.1 );
+    $capability = bma_us_dashboard_capability();
+    if ( '' === $capability ) {
+        return;
+    }
+    add_menu_page( 'BMA Update Scheduler', 'Update Scheduler', $capability, 'bma-update-scheduler', 'bma_us_render_dashboard', 'dashicons-update', 3.1 );
     
 }
 
@@ -180,7 +200,7 @@ function bma_us_calculate_next_run( $settings, $after = null ) {
 
 add_action( 'wp_ajax_bma_us_schedule_preview', 'bma_us_schedule_preview' );
 function bma_us_schedule_preview() {
-    if ( ! current_user_can( 'update_core' ) ) { wp_send_json_error( array( 'message' => 'Permission denied.' ), 403 ); }
+    if ( ! bma_us_can_manage_schedule() ) { wp_send_json_error( array( 'message' => 'Permission denied.' ), 403 ); }
     check_ajax_referer( 'bma_us_schedule_preview', 'nonce' );
     $input = isset( $_POST['schedule'] ) && is_array( $_POST['schedule'] ) ? map_deep( wp_unslash( $_POST['schedule'] ), 'sanitize_text_field' ) : array();
     $settings = bma_us_get_settings();
@@ -262,12 +282,16 @@ add_action( 'admin_post_bma_us_save_schedule', 'bma_us_save_schedule' );
 
 
 function bma_us_save_schedule() {
-    if ( ! current_user_can( 'update_core' ) ) {
+    if ( ! bma_us_can_manage_schedule() ) {
         wp_die( 'You do not have permission to perform this action.' );
         
     }
     check_admin_referer( 'bma_us_save_schedule' );
+    $previous_settings = bma_us_get_settings();
     foreach ( array( 'plugins' => 'update_plugins', 'themes' => 'update_themes', 'core' => 'update_core' ) as $field => $capability ) {
+        if ( ! empty( $previous_settings['enabled'] ) && ! empty( $previous_settings[ $field ] ) && ! current_user_can( $capability ) ) {
+            wp_die( 'You do not have permission to replace the existing schedule for this update category.' );
+        }
         if ( isset( $_POST[ $field ] ) && ! current_user_can( $capability ) ) {
             wp_die( 'You do not have permission to schedule the selected update categories.' );
             
@@ -359,7 +383,7 @@ add_action( 'admin_post_bma_us_update_now', 'bma_us_update_selected_now' );
 
 
 function bma_us_update_selected_now() {
-    if ( ! current_user_can( 'update_core' ) ) {
+    if ( '' === bma_us_dashboard_capability() ) {
         wp_die( 'You do not have permission to perform updates.' );
         
     }
@@ -551,9 +575,10 @@ define( 'BMA_US_LAST_SAFETY_CHECK', 'bma_us_last_safety_check' );
 function bma_us_run_safety_checks( $plugins = array(), $themes = array(), $update_core = false ) {
     bma_us_load_update_files();
     $result = array( 'passed' => true, 'blockers' => array(), 'warnings' => array(), );
-    if ( ! wp_is_file_mod_allowed( 'capability_update_core' ) ) {
-        $result['blockers'][] = 'WordPress file modification policy currently forbids updates.';
-        
+    foreach ( array( 'update_plugins' => ! empty( $plugins ), 'update_themes' => ! empty( $themes ), 'update_core' => (bool) $update_core ) as $capability => $needed ) {
+        if ( $needed && ! wp_is_file_mod_allowed( 'capability_' . $capability ) ) {
+            $result['blockers'][] = 'WordPress file modification policy currently forbids ' . str_replace( '_', ' ', $capability ) . '.';
+        }
     }
     $maintenance_file = ABSPATH . '.maintenance';
     if ( file_exists( $maintenance_file ) ) {
@@ -2170,7 +2195,7 @@ function bma_us_status_badge( $status ) {
 
 
 function bma_us_render_dashboard() {
-    if ( ! current_user_can( 'update_core' ) ) {
+    if ( '' === bma_us_dashboard_capability() ) {
         wp_die( 'You do not have permission to access this page.' );
         
     }
@@ -2356,7 +2381,7 @@ Timezone:
 <tbody>
 <tr>
 <td class="bma-checkbox-column">
-<?php if ( $core_update_count ) : ?>
+<?php if ( $core_update_count && current_user_can( 'update_core' ) ) : ?>
 <input
 									type="checkbox"
 									class="bma-update-checkbox"
@@ -2473,7 +2498,7 @@ Plugins
     ?>"
 							>
 <td class="bma-checkbox-column">
-<?php if ( $has_update && ! $protected ) : ?>
+<?php if ( $has_update && ! $protected && current_user_can( 'update_plugins' ) ) : ?>
 
 										<input
 											type="checkbox"
@@ -2633,7 +2658,7 @@ Themes
     ?>"
 							>
 <td class="bma-checkbox-column">
-<?php if ( $has_update ) : ?>
+<?php if ( $has_update && current_user_can( 'update_themes' ) ) : ?>
 
 										<input
 											type="checkbox"
@@ -2823,6 +2848,7 @@ by
 								type="checkbox"
 								name="plugins"
 								value="1"
+								<?php disabled( ! current_user_can( 'update_plugins' ) ); ?>
 								<?php checked( $settings['plugins'], 1 );
     ?>
 							>
@@ -2838,6 +2864,7 @@ by
 								type="checkbox"
 								name="themes"
 								value="1"
+								<?php disabled( ! current_user_can( 'update_themes' ) ); ?>
 								<?php checked( $settings['themes'], 1 );
     ?>
 							>
@@ -2853,6 +2880,7 @@ by
 								type="checkbox"
 								name="core"
 								value="1"
+								<?php disabled( ! current_user_can( 'update_core' ) ); ?>
 								<?php checked( $settings['core'], 1 );
     ?>
 							>
@@ -3093,12 +3121,11 @@ Timezone:
 							</strong>
 </div>
 </div>
-<button
-						type="submit"
-						class="button button-primary"
-					>
-						Save Schedule
-					</button>
+<?php if ( bma_us_can_manage_schedule() ) : ?>
+<button type="submit" class="button button-primary">Save Schedule</button>
+<?php else : ?>
+<p>Your account does not have permission to save the shared update schedule.</p>
+<?php endif; ?>
 </div>
 </form>
 </div>
@@ -4559,7 +4586,7 @@ function bma_us_render_update_history() {
 					Recent manual and scheduled update activity.
 				</p>
 </div>
-<?php if ( ! empty( $history ) ) : ?>
+<?php if ( ! empty( $history ) && current_user_can( 'update_core' ) ) : ?>
 
 				<form
 					method="post"
