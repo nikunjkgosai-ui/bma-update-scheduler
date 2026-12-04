@@ -36,11 +36,25 @@ final class BMA_US_Site_Manager_Connection {
 		add_action( 'admin_post_bma_us_sm_revoke', array( __CLASS__, 'revoke' ) );
 	}
 
+	public static function management_capability() {
+		if ( current_user_can( 'update_core' ) ) {
+			return 'update_core';
+		}
+		if ( current_user_can( 'manage_options' ) && ( current_user_can( 'update_plugins' ) || current_user_can( 'update_themes' ) ) ) {
+			return 'manage_options';
+		}
+		return '';
+	}
+
 	public static function admin_menu() {
+		$capability = self::management_capability();
+		if ( '' === $capability ) {
+			return;
+		}
 		add_management_page(
 			'BMA Site Manager Connection',
 			'Site Manager Connection',
-			'update_core',
+			$capability,
 			self::PAGE_SLUG,
 			array( __CLASS__, 'render' )
 		);
@@ -348,7 +362,7 @@ final class BMA_US_Site_Manager_Connection {
 	}
 
 	private static function authorize( $action ) {
-		if ( ! current_user_can( 'update_core' ) ) {
+		if ( '' === self::management_capability() ) {
 			wp_die( esc_html__( 'You are not allowed to manage this connection.', 'bma-update-scheduler' ) );
 		}
 		check_admin_referer( $action );
@@ -424,7 +438,7 @@ final class BMA_US_Site_Manager_Connection {
 	}
 
 	public static function render() {
-		if ( ! current_user_can( 'update_core' ) ) {
+		if ( '' === self::management_capability() ) {
 			wp_die( esc_html__( 'You do not have permission to access this page.', 'bma-update-scheduler' ) );
 		}
 		$settings = self::settings();
