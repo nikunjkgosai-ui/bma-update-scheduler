@@ -3,7 +3,7 @@ Tags: updates, scheduled updates, backup, maintenance
 Requires at least: 6.3
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.0.30
+Stable tag: 1.0.31
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/old-licenses/gpl-2.0.html
 
@@ -81,6 +81,9 @@ BMA excludes itself and Code Snippets from BMA's scheduled update batches. WordP
 A consistent MySQL/MariaDB connection supporting advisory locks and WordPress filesystem access. The default verified mode also requires active UpdraftPlus with a qualifying backup; External / Server Backup mode requires an administrator-confirmed independent backup strategy. WP-Cron needs traffic or a server cron trigger. Email delivery depends on the site's mail configuration.
 
 == Changelog ==
+
+= 1.0.31 =
+* Exclude the repository's .gitignore file from the installable ZIP.
 
 = 1.0.30 =
 * Allow site administrators with plugin or theme update permissions to manage those schedules and the Site Manager Connection on managed WordPress hosts.
