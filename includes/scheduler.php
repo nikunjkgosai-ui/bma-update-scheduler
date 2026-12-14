@@ -83,11 +83,42 @@ function bma_us_refresh_updates() {
     
 }
 
+add_action( 'admin_post_bma_us_check_now', 'bma_us_check_now' );
+function bma_us_check_now() {
+    if ( '' === bma_us_dashboard_capability() ) {
+        wp_die( 'You do not have permission to check for updates.' );
+    }
+    check_admin_referer( 'bma_us_check_now' );
+    $notice = 'locked';
+    if ( bma_us_set_lock() ) {
+        try {
+            foreach ( array( 'update_plugins', 'update_themes', 'update_core' ) as $key ) {
+                delete_site_transient( $key );
+            }
+            bma_us_refresh_updates();
+            bma_us_save_last_check( 'manual', 'checked', 'Manual update check completed. No updates were installed.' );
+            $notice = 'checked_now';
+        } finally {
+            bma_us_release_lock();
+        }
+    }
+    bma_us_notice_redirect( add_query_arg( 'bma_notice', $notice, admin_url( 'admin.php?page=bma-update-scheduler' ) ) );
+    exit;
+}
+
+function bma_us_read_exclusions( $field, $installed ) {
+    if ( ! isset( $_POST[ $field ] ) || ! is_array( $_POST[ $field ] ) ) {
+        return array();
+    }
+    $submitted = array_filter( wp_unslash( $_POST[ $field ] ), 'is_string' );
+    return array_values( array_intersect( array_keys( $installed ), array_map( 'sanitize_text_field', $submitted ) ) );
+}
+
 
 function bma_us_get_settings() {
     $defaults = array( 'enabled' => 0, 'plugins' => 1, 'themes' => 1, 'core' => 0, 'frequency' => 'weekly', 'weekdays' => array( 'monday' ), 'month_day' => '1', 'day' => 'sunday', 'time' => '02:00', 'selected_plugins' => array(), 'selected_themes' => array(), 'notification_email' => '', 'backup_mode' => 'updraft', );
     $saved = get_option( BMA_US_OPTION, array() );
-    return wp_parse_args( $saved, $defaults );
+    return wp_parse_args( $saved, $defaults + array( 'excluded_plugins' => array(), 'excluded_themes' => array() ) );
     
 }
 
@@ -378,6 +409,8 @@ function bma_us_save_schedule() {
         
     }
     $settings = array( 'scheduled_by' => get_current_user_id(), 'notification_email' => $notification_email, 'backup_mode' => $backup_mode, 'enabled' => isset( $_POST['enabled'] ) ? 1 : 0, 'plugins' => isset( $_POST['plugins'] ) ? 1 : 0, 'themes' => isset( $_POST['themes'] ) ? 1 : 0, 'core' => isset( $_POST['core'] ) ? 1 : 0, 'frequency' => $frequency, 'weekdays' => $weekdays, 'month_day' => $month_day, 'day' => $day, 'time' => $time, 'selected_plugins' => array_values( array_unique( $selected_plugins ) ), 'selected_themes' => array_values( array_unique( $selected_themes ) ), );
+    $settings['excluded_plugins'] = current_user_can( 'update_plugins' ) ? bma_us_read_exclusions( 'excluded_plugins', get_plugins() ) : $previous_settings['excluded_plugins'];
+    $settings['excluded_themes'] = current_user_can( 'update_themes' ) ? bma_us_read_exclusions( 'excluded_themes', wp_get_themes() ) : $previous_settings['excluded_themes'];
     $saved_schedule = bma_us_reschedule_event( $settings );
     if ( $saved_schedule ) {
         update_option( BMA_US_OPTION, $settings, false );
@@ -1464,7 +1497,7 @@ function bma_us_queue_rank_math_retry( &$results, $trigger, $user_id ) {
         if ( $free === $detail['item'] && 'success' === $detail['status'] ) {
             $free_updated = true;
         }
-        if ( $pro === $detail['item'] && 'failed' === $detail['status'] && 'no_package' === ( $detail['error_code'] ?? '' ) ) {
+        if ( $pro === $detail['item'] && in_array( $detail['status'], array( 'failed', 'skipped' ), true ) && 'no_package' === ( $detail['error_code'] ?? '' ) ) {
             $pro_index = $index;
         }
     }
@@ -1511,6 +1544,7 @@ function bma_us_run_rank_math_pro_retry( $token ) {
     if ( 'scheduled' === $trigger ) {
         $settings = bma_us_get_settings();
         if ( empty( $settings['enabled'] ) || empty( $settings['plugins'] ) || $user_id !== absint( $settings['scheduled_by'] ?? 0 ) ||
+            in_array( $pro, (array) $settings['excluded_plugins'], true ) ||
             ( ! empty( $settings['selected_plugins'] ) && ! in_array( $pro, $settings['selected_plugins'], true ) ) ) {
             return;
         }
@@ -1858,6 +1892,10 @@ function bma_us_render_post_update_health() {
 }
 
 
+function bma_us_package_error_status( $error ) {
+    return in_array( $error->get_error_code(), array( 'no_package', 'incompatible_wp_required_version', 'incompatible_php_required_version' ), true ) ? 'skipped' : 'failed';
+}
+
 function bma_us_run_updates( $plugins = array(), $themes = array(), $update_core = false ) {
     bma_us_load_update_files();
     $results = array( 'success' => 0, 'failed' => 0, 'skipped' => 0, 'details' => array(), );
@@ -1909,8 +1947,9 @@ function bma_us_run_updates( $plugins = array(), $themes = array(), $update_core
                     
                 }
                 if ( is_wp_error( $result ) ) {
-                    $results['failed']++;
-                    $results['details'][] = array( 'type' => 'plugin', 'item' => $plugin_file, 'status' => 'failed', 'message' => $result->get_error_message(), 'error_code' => $result->get_error_code(), );
+                    $status = bma_us_package_error_status( $result );
+                    $results[ $status ]++;
+                    $results['details'][] = array( 'type' => 'plugin', 'item' => $plugin_file, 'status' => $status, 'message' => $result->get_error_message(), 'error_code' => $result->get_error_code(), );
                     continue;
                     
                 }
@@ -1972,10 +2011,11 @@ function bma_us_run_updates( $plugins = array(), $themes = array(), $update_core
             }
             $skin = new Automatic_Upgrader_Skin();
             $upgrader = new Theme_Upgrader( $skin );
-            $result = $upgrader->upgrade( $stylesheet );
+            $result = $upgrader->upgrade( $stylesheet, array( 'clear_update_cache' => false ) );
             if ( is_wp_error( $result ) ) {
-                $results['failed']++;
-                $results['details'][] = array( 'type' => 'theme', 'item' => $stylesheet, 'status' => 'failed', 'old_version' => $old_version, 'new_version' => $target_version, 'message' => $result->get_error_message(), );
+                $status = bma_us_package_error_status( $result );
+                $results[ $status ]++;
+                $results['details'][] = array( 'type' => 'theme', 'item' => $stylesheet, 'status' => $status, 'old_version' => $old_version, 'new_version' => $target_version, 'message' => $result->get_error_message(), );
                 continue;
                 
             }
@@ -1990,7 +2030,7 @@ function bma_us_run_updates( $plugins = array(), $themes = array(), $update_core
                 continue;
                 
             }
-            wp_clean_themes_cache( true );
+            wp_clean_themes_cache( false );
             $updated_theme = wp_get_theme( $stylesheet );
             $new_version = '';
             if ( $updated_theme->exists() ) {
@@ -2148,6 +2188,8 @@ function bma_us_run_scheduled_updates() {
             }
         }
     }
+    $plugins = array_values( array_diff( $plugins, (array) $settings['excluded_plugins'] ) );
+    $themes  = array_values( array_diff( $themes, (array) $settings['excluded_themes'] ) );
     if ( ! $plugins && ! $themes && ! $core ) {
         bma_us_save_last_check( 'scheduled', 'no_updates', 'Scheduled check completed. No eligible updates were available.' );
         return;
@@ -2179,10 +2221,18 @@ function bma_us_render_notices() {
     $notice_data = bma_us_get_notice_data();
     $schedule_error = get_option( 'bma_us_schedule_error', '' );
     if ( is_string( $schedule_error ) && '' !== $schedule_error ) {
-        echo '<div class="notice notice-error"><p><strong>BMA Update Scheduler:</strong> ' . esc_html( 'Schedule could not be saved: ' . $schedule_error . ' Review and save the schedule again.' ) . '</p></div>';
+        echo '<div class="notice notice-error"><p><strong>BMA Update Scheduler:</strong> ' . esc_html( 'WordPress could not schedule an update run: ' . $schedule_error . ' Review and save the schedule again.' ) . '</p></div>';
         
     }
     $saved_settings = bma_us_get_settings();
+    if ( ! empty( $saved_settings['enabled'] ) ) {
+        $next = wp_next_scheduled( BMA_US_CRON_HOOK );
+        if ( ! $next ) {
+            echo '<div class="notice notice-warning"><p>Scheduled updates are enabled, but no run is queued. Save the schedule again.</p></div>';
+        } elseif ( $next < time() - 5 * MINUTE_IN_SECONDS ) {
+            echo '<div class="notice notice-warning"><p>' . esc_html( sprintf( 'The scheduled run is overdue by %s. Check WP-Cron or your server cron job.', human_time_diff( $next, time() ) ) ) . '</p></div>';
+        }
+    }
     if ( ! empty( $saved_settings['enabled'] ) && empty( $saved_settings['scheduled_by'] ) ) {
         echo '<div class="notice notice-warning"><p>BMA scheduled updates require authorization. Save Schedule once with an authorized administrator account.</p></div>';
         
@@ -2192,6 +2242,10 @@ function bma_us_render_notices() {
         
     }
     $notice = $notice_data['notice'];
+    if ( 'checked_now' === $notice ) {
+        echo '<div class="notice notice-success is-dismissible"><p>Manual update check completed.</p></div>';
+        return;
+    }
     if ( 'schedule_saved' === $notice ) {
         echo '<div class="notice notice-success is-dismissible">';
         echo '<p><strong>BMA Update Scheduler:</strong> Schedule saved successfully.</p>';
@@ -2339,6 +2393,12 @@ function bma_us_render_dashboard() {
 					Manage WordPress, plugin and theme updates.
 				</p>
 </div>
+<div class="bma-header-actions">
+<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+    <input type="hidden" name="action" value="bma_us_check_now">
+    <?php wp_nonce_field( 'bma_us_check_now' ); ?>
+    <button type="submit" class="button">Check for Updates</button>
+</form>
 <div class="bma-header-meta">
 <?php if ( $plugin_version ) : ?>
 Version:
@@ -2352,6 +2412,8 @@ Timezone:
 				</strong>
 </div>
 </div>
+</div>
+<hr class="wp-header-end">
 <?php bma_us_render_notices();
     ?>
 		<?php bma_us_render_last_update_debug();
@@ -3155,18 +3217,37 @@ Timezone:
 </div>
 </div>
 </div>
-<div class="bma-backup-mode-settings">
+<details class="bma-backup-mode-settings">
+    <summary><strong>Scheduled exclusions (<?php echo esc_html( count( (array) $settings['excluded_plugins'] ) + count( (array) $settings['excluded_themes'] ) ); ?>)</strong></summary>
+    <p>Excluded items are skipped by the schedule. You can still update them manually.</p>
+    <div class="bma-selection-grid">
+        <fieldset>
+            <legend>Plugins</legend>
+            <?php foreach ( $plugins as $file => $plugin ) : ?>
+                <?php if ( bma_us_is_protected_plugin( $file ) ) { continue; } ?>
+                <label class="bma-backup-mode-option"><input type="checkbox" name="excluded_plugins[]" value="<?php echo esc_attr( $file ); ?>" <?php checked( in_array( $file, (array) $settings['excluded_plugins'], true ) ); disabled( ! current_user_can( 'update_plugins' ) ); ?>><?php echo esc_html( $plugin['Name'] ?? $file ); ?></label>
+            <?php endforeach; ?>
+        </fieldset>
+        <fieldset>
+            <legend>Themes</legend>
+            <?php foreach ( $themes as $stylesheet => $theme ) : ?>
+                <label class="bma-backup-mode-option"><input type="checkbox" name="excluded_themes[]" value="<?php echo esc_attr( $stylesheet ); ?>" <?php checked( in_array( $stylesheet, (array) $settings['excluded_themes'], true ) ); disabled( ! current_user_can( 'update_themes' ) ); ?>><?php echo esc_html( $theme->get( 'Name' ) ); ?></label>
+            <?php endforeach; ?>
+        </fieldset>
+    </div>
+</details>
+<div class="bma-backup-mode-settings" id="bma-backup-protection">
 <h3>Backup Protection</h3>
 <p>Choose how BMA confirms that updates are covered by a backup strategy.</p>
 <label class="bma-backup-mode-option">
 <input type="radio" name="backup_mode" value="updraft" <?php checked( $settings['backup_mode'], 'updraft' ); ?>>
-<span><strong>Verified UpdraftPlus backup</strong><small>Require active UpdraftPlus and a recent, complete backup before manual or scheduled updates.</small></span>
+<span><strong>Verified UpdraftPlus backup</strong><small>Require active UpdraftPlus and a successful, complete backup before manual or scheduled updates.</small></span>
 </label>
 <label class="bma-backup-mode-option">
 <input type="radio" name="backup_mode" value="external" <?php checked( $settings['backup_mode'], 'external' ); ?>>
 <span><strong>External / Server Backup</strong><small>Allow updates when backups are managed by the hosting provider, server, or another system that BMA cannot inspect.</small></span>
 </label>
-<label class="bma-external-backup-confirmation">
+<label class="bma-external-backup-confirmation" <?php if ( 'external' !== $settings['backup_mode'] ) { echo 'hidden'; } ?>>
 <input type="checkbox" name="external_backup_confirmed" value="1" <?php checked( $settings['backup_mode'], 'external' ); ?>>
 <span>I confirm that this website has an independently managed backup and understand that BMA cannot verify its freshness, completeness, or restorability.</span>
 </label>
@@ -3241,6 +3322,15 @@ Timezone:
     margin:0;
     color:#646970;
     
+}
+.bma-header-actions {
+    display:flex;
+    align-items:center;
+    flex-wrap:wrap;
+    gap:12px;
+}
+.bma-header-actions form {
+    margin:0;
 }
 .bma-header-meta {
     background:#fff;
@@ -3748,15 +3838,14 @@ Timezone:
     
 }
 .bma-backup-mode-settings {
-    margin:0 26px 20px;
-    padding:20px;
+    margin:0 16px 16px;
+    padding:16px;
     border:1px solid #e2e8f0;
-    border-radius:14px;
+    border-radius:12px;
     background:#fff;
-    box-shadow:0 4px 16px rgba(15,23,42,.035);
 }
 .bma-backup-mode-settings h3 {
-    margin:0 0 5px;
+    margin:0 0 8px;
 }
 .bma-backup-mode-settings > p {
     margin:0 0 14px;
@@ -3766,12 +3855,10 @@ Timezone:
     display:flex;
     align-items:flex-start;
     gap:10px;
-    padding:12px;
-    border:1px solid #e2e8f0;
-    border-radius:9px;
-    margin-top:9px;
+    margin:12px 0;
 }
 .bma-backup-mode-option input {
+    flex-shrink:0;
     margin-top:3px;
 }
 .bma-backup-mode-option strong,
@@ -3794,7 +3881,11 @@ Timezone:
     color:#3c434a;
 }
 .bma-external-backup-confirmation input {
+    flex-shrink:0;
     margin-top:2px;
+}
+.bma-external-backup-confirmation[hidden] {
+    display:none;
 }
 .bma-update-scheduler .bma-notification-settings {
     margin:0 26px 24px;
@@ -4356,6 +4447,21 @@ Timezone:
 </style>
 <script>
 document.addEventListener('DOMContentLoaded', function () {
+const backupCard = document.getElementById('bma-backup-protection');
+if (backupCard) {
+    const external = backupCard.querySelector('input[name="backup_mode"][value="external"]');
+    const confirmation = backupCard.querySelector('.bma-external-backup-confirmation');
+    const checkbox = confirmation.querySelector('input');
+    const syncBackupMode = function () {
+        confirmation.hidden = !external.checked;
+        checkbox.required = external.checked;
+        checkbox.disabled = !external.checked;
+    };
+    backupCard.querySelectorAll('input[name="backup_mode"]').forEach(function (option) {
+        option.addEventListener('change', syncBackupMode);
+    });
+    syncBackupMode();
+}
 document.querySelectorAll('.bma-dismissible-report').forEach(function (panel) {
 const key = panel.dataset.dismissKey;
 const reportId = panel.dataset.reportId;
