@@ -106,14 +106,6 @@ function bma_us_check_now() {
     exit;
 }
 
-function bma_us_read_exclusions( $field, $installed ) {
-    if ( ! isset( $_POST[ $field ] ) || ! is_array( $_POST[ $field ] ) ) {
-        return array();
-    }
-    $submitted = array_filter( wp_unslash( $_POST[ $field ] ), 'is_string' );
-    return array_values( array_intersect( array_keys( $installed ), array_map( 'sanitize_text_field', $submitted ) ) );
-}
-
 
 function bma_us_get_settings() {
     $defaults = array( 'enabled' => 0, 'plugins' => 1, 'themes' => 1, 'core' => 0, 'frequency' => 'weekly', 'weekdays' => array( 'monday' ), 'month_day' => '1', 'day' => 'sunday', 'time' => '02:00', 'selected_plugins' => array(), 'selected_themes' => array(), 'notification_email' => '', 'backup_mode' => 'updraft', );
@@ -409,8 +401,20 @@ function bma_us_save_schedule() {
         
     }
     $settings = array( 'scheduled_by' => get_current_user_id(), 'notification_email' => $notification_email, 'backup_mode' => $backup_mode, 'enabled' => isset( $_POST['enabled'] ) ? 1 : 0, 'plugins' => isset( $_POST['plugins'] ) ? 1 : 0, 'themes' => isset( $_POST['themes'] ) ? 1 : 0, 'core' => isset( $_POST['core'] ) ? 1 : 0, 'frequency' => $frequency, 'weekdays' => $weekdays, 'month_day' => $month_day, 'day' => $day, 'time' => $time, 'selected_plugins' => array_values( array_unique( $selected_plugins ) ), 'selected_themes' => array_values( array_unique( $selected_themes ) ), );
-    $settings['excluded_plugins'] = current_user_can( 'update_plugins' ) ? bma_us_read_exclusions( 'excluded_plugins', get_plugins() ) : $previous_settings['excluded_plugins'];
-    $settings['excluded_themes'] = current_user_can( 'update_themes' ) ? bma_us_read_exclusions( 'excluded_themes', wp_get_themes() ) : $previous_settings['excluded_themes'];
+    $settings['excluded_plugins'] = $previous_settings['excluded_plugins'];
+    if ( current_user_can( 'update_plugins' ) ) {
+        $excluded_plugins = isset( $_POST['excluded_plugins'] ) && is_array( $_POST['excluded_plugins'] )
+            ? map_deep( wp_unslash( $_POST['excluded_plugins'] ), 'sanitize_text_field' )
+            : array();
+        $settings['excluded_plugins'] = array_values( array_intersect( array_keys( get_plugins() ), array_filter( $excluded_plugins, 'is_string' ) ) );
+    }
+    $settings['excluded_themes'] = $previous_settings['excluded_themes'];
+    if ( current_user_can( 'update_themes' ) ) {
+        $excluded_themes = isset( $_POST['excluded_themes'] ) && is_array( $_POST['excluded_themes'] )
+            ? map_deep( wp_unslash( $_POST['excluded_themes'] ), 'sanitize_text_field' )
+            : array();
+        $settings['excluded_themes'] = array_values( array_intersect( array_keys( wp_get_themes() ), array_filter( $excluded_themes, 'is_string' ) ) );
+    }
     $saved_schedule = bma_us_reschedule_event( $settings );
     if ( $saved_schedule ) {
         update_option( BMA_US_OPTION, $settings, false );
